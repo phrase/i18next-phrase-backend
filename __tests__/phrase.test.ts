@@ -284,6 +284,26 @@ describe('requestTranslations', () => {
       expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'metadata unreadable' }), 'en');
     });
 
+    test('keeps the last good body when a refresh returns malformed JSON', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      const expirationKey = 'MY_DISTRIBUTION::MY_SECRET::en::expiration';
+      storage.data.set(expirationKey, '0');
+
+      setGlobalFetch(
+        jest.fn(() =>
+          Promise.resolve({ status: 200, ok: true, url: 'https://example.com/foo', text: () => Promise.resolve('{oops') }),
+        ) as jest.Mock,
+      );
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(storage.data.get('MY_DISTRIBUTION::MY_SECRET::en')).toBe(JSON.stringify(mockResponse));
+      expect(storage.data.get(expirationKey)).toBe('0');
+    });
+
     test('reports and rejects when the cached body is corrupt', async () => {
       const storage = new FakeStorage();
       const onError = jest.fn();

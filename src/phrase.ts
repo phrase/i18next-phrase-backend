@@ -109,6 +109,8 @@ export default class Phrase {
         const response = await this.api.getTranslations({ locale: localeCode, uuid, currentVersion, lastUpdate });
 
         if (response != null) {
+          // Validate before caching so a malformed body cannot overwrite the last good one.
+          JSON.parse(response.body);
           this.log('OTA update for `' + localeCode + '`: OK');
           await this.cacheResponse(cacheKey, response);
           cachedBody = response.body;
