@@ -89,11 +89,23 @@ describe('requestTranslations', () => {
   });
 
   describe('when the request fails (4xx)', () => {
-    test('returns an empty object', async () => {
+    test('rejects with an error', async () => {
       const phrase = makePhrase();
       setGlobalFetch(makeFetch(400));
-      const translations = await phrase.requestTranslations('en');
-      expect(translations).toEqual({});
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('HTTP code 400');
+    });
+  });
+
+  describe('when the locale is not found (404)', () => {
+    test('returns an empty object, caches it and does not report an error', async () => {
+      const onError = jest.fn();
+      const phrase = makePhrase({ onError });
+      const fetchMock = makeFetch(404);
+      setGlobalFetch(fetchMock);
+      expect(await phrase.requestTranslations('xx')).toEqual({});
+      expect(await phrase.requestTranslations('xx')).toEqual({});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(onError).not.toHaveBeenCalled();
     });
   });
 
@@ -169,12 +181,150 @@ describe('requestTranslations', () => {
     });
   });
 
-  describe('empty cache after failed fetch', () => {
-    test('returns empty object when cache is empty and fetch errored', async () => {
+  describe('failed fetch', () => {
+    const failingFetch = () => jest.fn(() => Promise.reject(new TypeError('fetch failed'))) as jest.Mock;
+
+    test('rejects on a 5xx when the cache is empty', async () => {
       const phrase = makePhrase();
       setGlobalFetch(makeFetch(500));
-      const result = await phrase.requestTranslations('en');
-      expect(result).toEqual({});
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('HTTP code 500');
+    });
+
+    test('rejects on a network error when the cache is empty', async () => {
+      const phrase = makePhrase();
+      setGlobalFetch(failingFetch());
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('fetch failed');
+    });
+
+    test('does not lock out future fetches after a failure', async () => {
+      const phrase = makePhrase();
+      setGlobalFetch(makeFetch(500));
+      await expect(phrase.requestTranslations('en')).rejects.toThrow();
+      setGlobalFetch(makeFetch(200));
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+    });
+
+    test('serves the stale cached body when a refresh fails, and retries on the next call', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', '0');
+
+      const failing = makeFetch(503);
+      setGlobalFetch(failing);
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(failing).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledTimes(2);
+    });
+
+    test('serves the stale cached body on a network error', async () => {
+      const storage = new FakeStorage();
+      const phrase = makePhrase({ storage });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', '0');
+
+      setGlobalFetch(failingFetch());
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+    });
+
+    test('refetches when the body was evicted but the expiration key survives', async () => {
+      const storage = new FakeStorage();
+      const phrase = makePhrase({ storage });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.delete('MY_DISTRIBUTION::MY_SECRET::en');
+
+      setGlobalFetch(makeFetch(500));
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('HTTP code 500');
+    });
+
+    test('omits validators and recovers the body when it was evicted but validators survive', async () => {
+      const storage = new FakeStorage();
+      const phrase = makePhrase({ storage });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.delete('MY_DISTRIBUTION::MY_SECRET::en');
+
+      const fetchMock = makeFetch(200);
+      setGlobalFetch(fetchMock);
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      const requested = String(fetchMock.mock.calls[0][0]);
+      expect(requested).not.toContain('current_version');
+      expect(requested).not.toContain('last_update');
+    });
+
+    test('reports and rejects on errors outside the fetch, exactly once', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      jest.spyOn(storage, 'getItem').mockRejectedValue(new Error('storage down'));
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('storage down');
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    test('serves the stale body when the metadata read fails, reporting once', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', '0');
+
+      const original = storage.getItem.bind(storage);
+      jest.spyOn(storage, 'getItem').mockImplementation(async (key: string) => {
+        if (key.endsWith('::current_version')) throw new Error('metadata unreadable');
+        return original(key);
+      });
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'metadata unreadable' }), 'en');
+    });
+
+    test('keeps the last good body when a refresh returns malformed JSON', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      const expirationKey = 'MY_DISTRIBUTION::MY_SECRET::en::expiration';
+      storage.data.set(expirationKey, '0');
+
+      setGlobalFetch(
+        jest.fn(() =>
+          Promise.resolve({ status: 200, ok: true, url: 'https://example.com/foo', text: () => Promise.resolve('{oops') }),
+        ) as jest.Mock,
+      );
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(storage.data.get('MY_DISTRIBUTION::MY_SECRET::en')).toBe(JSON.stringify(mockResponse));
+      expect(storage.data.get(expirationKey)).toBe('0');
+    });
+
+    test('reports and rejects when the cached body is corrupt', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en', '{not json');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', (Date.now() + 100000).toString());
+      await expect(phrase.requestTranslations('en')).rejects.toThrow();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    test('calls onError without needing debug, and ignores errors thrown by it', async () => {
+      const consoleSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      const onError = jest.fn(() => {
+        throw new Error('boom');
+      });
+      const phrase = makePhrase({ onError });
+      setGlobalFetch(makeFetch(500));
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('HTTP code 500');
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'HTTP code 500' }), 'en');
+      expect(consoleSpy).not.toHaveBeenCalled();
+      consoleSpy.mockRestore();
     });
   });
 
@@ -296,8 +446,7 @@ describe('requestTranslations', () => {
       const phrase = new Phrase({ distribution: 'D', environment: 'S', cacheExpirationTime: 60, storage });
       setGlobalFetch(makeFetch(200));
 
-      const result1 = await phrase.requestTranslations('en');
-      expect(result1).toEqual({});
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('storage unavailable');
       expect((phrase as any).uuidPromise).toBeNull();
 
       const result2 = await phrase.requestTranslations('en');

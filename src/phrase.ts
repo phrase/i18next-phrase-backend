@@ -20,6 +20,7 @@ export interface Options {
   datacenter?: Datacenter;
   host?: string;
   debug?: boolean;
+  onError?: (error: Error, localeCode: string) => void;
   format?: 'i18next' | 'i18next_4';
   storage?: PhraseStorage;
 }
@@ -68,45 +69,74 @@ export default class Phrase {
     return uuid;
   }
 
+  private reportError(localeCode: string, e: unknown) {
+    this.log('OTA update for `' + localeCode + '`: ERROR: ' + e);
+    try {
+      this.options.onError?.(e instanceof Error ? e : new Error(String(e)), localeCode);
+    } catch (callbackError) {
+      this.log('onError callback threw: ' + callbackError);
+    }
+  }
+
   async requestTranslations(localeCode: string): Promise<Record<string, unknown>> {
     try {
-      const uuid = await this.getUUID();
-      const cacheKey = this.generateCacheKey(this.options.distribution, this.options.environment, localeCode);
-      const expirationKey = `${cacheKey}::expiration`;
-      const expirationDate = await this.storage.getItem(expirationKey);
+      return await this.loadTranslations(localeCode);
+    } catch (e) {
+      // Single reporting point for errors that reject; errors absorbed by the stale fallback are reported there.
+      this.reportError(localeCode, e);
+      throw e;
+    }
+  }
 
-      if (!expirationDate || Date.now() > parseInt(expirationDate)) {
-        const [currentVersion, lastUpdate, cachedBody] = await Promise.all([
-          this.storage.getItem(`${cacheKey}::current_version`),
-          this.storage.getItem(`${cacheKey}::last_update`),
-          this.storage.getItem(cacheKey),
-        ]);
+  private async loadTranslations(localeCode: string): Promise<Record<string, unknown>> {
+    const uuid = await this.getUUID();
+    const cacheKey = this.generateCacheKey(this.options.distribution, this.options.environment, localeCode);
+    const expirationKey = `${cacheKey}::expiration`;
+    const expirationDate = await this.storage.getItem(expirationKey);
+    let cachedBody = await this.storage.getItem(cacheKey);
+
+    // An expiration key without a body (evicted storage) must not suppress the fetch.
+    if (!cachedBody || !expirationDate || Date.now() > parseInt(expirationDate)) {
+      try {
+        // Validators are only meaningful together with a body to serve: without one, a 304 would leave nothing to return.
+        const [currentVersion, lastUpdate] = cachedBody
+          ? await Promise.all([
+              this.storage.getItem(`${cacheKey}::current_version`),
+              this.storage.getItem(`${cacheKey}::last_update`),
+            ])
+          : [null, null];
 
         const response = await this.api.getTranslations({ locale: localeCode, uuid, currentVersion, lastUpdate });
 
         if (response != null) {
+          // Validate before caching so a malformed body cannot overwrite the last good one.
+          JSON.parse(response.body);
           this.log('OTA update for `' + localeCode + '`: OK');
           await this.cacheResponse(cacheKey, response);
+          cachedBody = response.body;
         } else {
           this.log('OTA update for `' + localeCode + '`: NOT MODIFIED');
         }
 
         // Only set expiry when there is a body to serve — a 304 on a cold cache must not block retries.
-        if (response != null || cachedBody) {
+        if (cachedBody) {
           const expiryTime = 1000 * this.options.cacheExpirationTime!;
           await this.storage.setItem(expirationKey, (Date.now() + expiryTime).toString());
         }
+      } catch (e) {
+        // No body to fall back on: reject (reported once by requestTranslations).
+        if (!cachedBody) {
+          throw e;
+        }
+        // Serve the stale body; the expiration is left untouched so the next read retries.
+        this.reportError(localeCode, e);
       }
+    }
 
-      const cacheValue = await this.storage.getItem(cacheKey);
-      if (cacheValue) {
-        return JSON.parse(cacheValue);
-      } else {
-        this.log('Nothing found in cache, no translations returned');
-        return {};
-      }
-    } catch (e) {
-      this.log('OTA update for `' + localeCode + '`: ERROR: ' + e);
+    if (cachedBody) {
+      return JSON.parse(cachedBody);
+    } else {
+      this.log('Nothing found in cache, no translations returned');
       return {};
     }
   }
