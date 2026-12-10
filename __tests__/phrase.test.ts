@@ -242,6 +242,58 @@ describe('requestTranslations', () => {
       await expect(phrase.requestTranslations('en')).rejects.toThrow('HTTP code 500');
     });
 
+    test('omits validators and recovers the body when it was evicted but validators survive', async () => {
+      const storage = new FakeStorage();
+      const phrase = makePhrase({ storage });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.delete('MY_DISTRIBUTION::MY_SECRET::en');
+
+      const fetchMock = makeFetch(200);
+      setGlobalFetch(fetchMock);
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      const requested = String(fetchMock.mock.calls[0][0]);
+      expect(requested).not.toContain('current_version');
+      expect(requested).not.toContain('last_update');
+    });
+
+    test('reports and rejects on errors outside the fetch, exactly once', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      jest.spyOn(storage, 'getItem').mockRejectedValue(new Error('storage down'));
+      await expect(phrase.requestTranslations('en')).rejects.toThrow('storage down');
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    test('serves the stale body when the metadata read fails, reporting once', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      setGlobalFetch(makeFetch(200));
+      await phrase.requestTranslations('en');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', '0');
+
+      const original = storage.getItem.bind(storage);
+      jest.spyOn(storage, 'getItem').mockImplementation(async (key: string) => {
+        if (key.endsWith('::current_version')) throw new Error('metadata unreadable');
+        return original(key);
+      });
+      expect(await phrase.requestTranslations('en')).toEqual(mockResponse);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'metadata unreadable' }), 'en');
+    });
+
+    test('reports and rejects when the cached body is corrupt', async () => {
+      const storage = new FakeStorage();
+      const onError = jest.fn();
+      const phrase = makePhrase({ storage, onError });
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en', '{not json');
+      storage.data.set('MY_DISTRIBUTION::MY_SECRET::en::expiration', (Date.now() + 100000).toString());
+      await expect(phrase.requestTranslations('en')).rejects.toThrow();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
     test('calls onError without needing debug, and ignores errors thrown by it', async () => {
       const consoleSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
       const onError = jest.fn(() => {

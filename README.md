@@ -41,7 +41,7 @@ The backend accepts several options:
 * `datacenter`: `Datacenter.EU` (default) or `Datacenter.US`. Selects the Phrase OTA datacenter
 * `format`: By default this library uses the i18next format, if you use i18next v4 (for the new pluralization resolution strategy), set this to `i18next_4`
 * `storage`: Custom async storage implementation (see [React Native](#react-native) below)
-* `onError`: Optional `(error, locale) => void` callback invoked whenever fetching translations fails, regardless of `debug`. See [Error handling](#error-handling) below
+* `onError`: Optional `(error, locale) => void` callback invoked whenever loading translations fails (fetch, storage or cache errors), regardless of `debug`. See [Error handling](#error-handling) below
 
 ## React Native
 

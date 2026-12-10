@@ -79,6 +79,16 @@ export default class Phrase {
   }
 
   async requestTranslations(localeCode: string): Promise<Record<string, unknown>> {
+    try {
+      return await this.loadTranslations(localeCode);
+    } catch (e) {
+      // Single reporting point for errors that reject; errors absorbed by the stale fallback are reported there.
+      this.reportError(localeCode, e);
+      throw e;
+    }
+  }
+
+  private async loadTranslations(localeCode: string): Promise<Record<string, unknown>> {
     const uuid = await this.getUUID();
     const cacheKey = this.generateCacheKey(this.options.distribution, this.options.environment, localeCode);
     const expirationKey = `${cacheKey}::expiration`;
@@ -87,12 +97,15 @@ export default class Phrase {
 
     // An expiration key without a body (evicted storage) must not suppress the fetch.
     if (!cachedBody || !expirationDate || Date.now() > parseInt(expirationDate)) {
-      const [currentVersion, lastUpdate] = await Promise.all([
-        this.storage.getItem(`${cacheKey}::current_version`),
-        this.storage.getItem(`${cacheKey}::last_update`),
-      ]);
-
       try {
+        // Validators are only meaningful together with a body to serve: without one, a 304 would leave nothing to return.
+        const [currentVersion, lastUpdate] = cachedBody
+          ? await Promise.all([
+              this.storage.getItem(`${cacheKey}::current_version`),
+              this.storage.getItem(`${cacheKey}::last_update`),
+            ])
+          : [null, null];
+
         const response = await this.api.getTranslations({ locale: localeCode, uuid, currentVersion, lastUpdate });
 
         if (response != null) {
@@ -109,11 +122,12 @@ export default class Phrase {
           await this.storage.setItem(expirationKey, (Date.now() + expiryTime).toString());
         }
       } catch (e) {
-        this.reportError(localeCode, e);
-        // Serve the stale body if there is one; the expiration is left untouched so the next read retries.
+        // No body to fall back on: reject (reported once by requestTranslations).
         if (!cachedBody) {
           throw e;
         }
+        // Serve the stale body; the expiration is left untouched so the next read retries.
+        this.reportError(localeCode, e);
       }
     }
 
